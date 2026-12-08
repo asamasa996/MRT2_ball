@@ -179,6 +179,146 @@ for old, new in edits:
 open(path, "w", encoding="utf-8").write(src)
 print("patched OK")
 MRT2_PATCH_EOF
+# [2026-12-08] 埋め込み (座標) を直接扱う入口を足すパッチ。これまでの窓口・動きは変えない
+cat > "$W/patch_mrt2_embed.py" <<'MRT2_EMBED_EOF'
+"""
+patch_mrt2_embed.py   (埋め込み空間の試作 / 2026-12-08)
+---------------------------------------------------------------
+patch_mrt2_server.py を当てた後の app_local.py に、
+「埋め込み (768個の数値) を直接扱う」ための小さな入口を足すパッチ。RunPod 上で1回だけ実行する。
+
+使い方 (setup.sh が自動で行う):
+    python patch_mrt2_embed.py jam/app_local.py
+
+足すもの (3つだけ。これまでの動き・窓口はそのまま):
+  1. POST /mrt-embed     {"key":..., "texts":["lofi hip hop", ...]}
+                         -> {"dim":768, "vectors":["<base64 float32>", ...], "norms":[...]}
+     言葉を MusicCoCa で埋め込み (座標) にして返す。手元で座標の計算をするため。
+  2. POST /mrt-tokenize  {"key":..., "vectors":["<base64 float32>", ...]}
+                         -> {"tokens":[[12個の整数], ...]}
+     座標を 12 個のスタイルトークン (丸めた番号) にしたら何になるかを返す。音は作らない。
+  3. /mrt の {"type":"set"} に "style_vec": "<base64 float32 768個>" を足せるようにする。
+     付いていれば、prompts / weights から作る座標の代わりに、その座標をそのまま使う。
+     付いていなければ、これまでと全く同じ動き。
+
+なぜ座標の計算を手元に置くか:
+  サーバーの改造をこの 3 つに留めておけば、卒展で Mac mini に移すとき (MLX 版など別のサーバー) も
+  この 3 つを作り直すだけで、手元のコード (地図・方向・係数) はそのまま使える。
+
+合言葉: 環境変数 MRT2_KEY が空でなければ、"key" が一致しないと 403 を返す。
+---------------------------------------------------------------
+"""
+import sys
+
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+
+MARK = "[mrt2_embed patch]"
+if MARK in src:
+    sys.exit("already patched")
+if "[mrt2_swing patch]" not in src:
+    sys.exit("先に patch_mrt2_server.py を当ててください")
+
+EMBED_ENDPOINTS = '''
+
+# ---- [mrt2_embed patch] style embedding endpoints ----------------------------
+from fastapi.responses import JSONResponse as _JSONResponse
+
+
+def _vec_from_b64(s):
+    v = np.frombuffer(base64.b64decode(s), dtype="<f4").astype(np.float32)
+    if v.shape[0] != style_model.embedding_dim:
+        raise ValueError("style_vec must have %d floats, got %d" % (style_model.embedding_dim, v.shape[0]))
+    return v
+
+
+def _vec_to_b64(v):
+    return base64.b64encode(np.asarray(v, dtype="<f4").reshape(-1).tobytes()).decode("ascii")
+
+
+def _key_ok(body):
+    key = os.environ.get("MRT2_KEY", "")
+    return (not key) or _hmac.compare_digest(str(body.get("key", "")), key)
+
+
+def _embed_texts(texts):
+    out = []
+    with torch.no_grad():                               # 別スレッドで呼ばれるので、ここでも勾配を切る
+        for t in texts:
+            e = style_model.embed(t).float().reshape(-1).cpu().numpy()
+            out.append(e)
+    return out
+
+
+def _tokenize_vecs(vecs):
+    out = []
+    with torch.no_grad():
+        for v in vecs:
+            t = torch.from_numpy(np.ascontiguousarray(v)).to(style_model.device)
+            out.append([int(x) for x in style_model.tokenize(t).reshape(-1).tolist()])
+    return out
+
+
+@app.post("/mrt-embed")
+async def mrt_embed(request: Request):
+    body = await request.json()
+    if not _key_ok(body):
+        return _JSONResponse({"error": "bad key"}, status_code=403)
+    texts = [str(t)[:300] for t in (body.get("texts") or [])][:64]
+    vecs = await asyncio.get_event_loop().run_in_executor(None, _embed_texts, texts)
+    return {"dim": int(style_model.embedding_dim), "vectors": [_vec_to_b64(v) for v in vecs],
+            "norms": [float(np.linalg.norm(v)) for v in vecs]}
+
+
+@app.post("/mrt-tokenize")
+async def mrt_tokenize(request: Request):
+    body = await request.json()
+    if not _key_ok(body):
+        return _JSONResponse({"error": "bad key"}, status_code=403)
+    try:
+        vecs = [_vec_from_b64(s) for s in (body.get("vectors") or [])][:256]
+    except Exception as e:
+        return _JSONResponse({"error": repr(e)}, status_code=400)
+    toks = await asyncio.get_event_loop().run_in_executor(None, _tokenize_vecs, vecs)
+    return {"tokens": toks}
+# ---- [/mrt2_embed patch] ------------------------------------------------------
+
+'''
+
+edits = [
+    # 1) set に style_vec を保存する
+    ('''        "seed": int(body.get("seed", 0)),
+''', '''        "seed": int(body.get("seed", 0)),
+        "style_vec": str(body.get("style_vec") or ""),  # [mrt2_embed patch]
+'''),
+    # 2) style_vec が変わったらスタイルを作り直す
+    ('''                         tuple(bool(a) for a in aflags[:len(prompts)]))
+''', '''                         tuple(bool(a) for a in aflags[:len(prompts)]))
+            style_sig = style_sig + (c.get("style_vec") or "",)  # [mrt2_embed patch]
+'''),
+    # 3) style_vec があれば、その座標を丸めたトークンを使う
+    ('''                cur_tokens = style_model.tokenize(emb).tolist()
+''', '''                cur_tokens = style_model.tokenize(emb).tolist()
+                _sv = c.get("style_vec")  # [mrt2_embed patch]
+                if _sv:
+                    try:
+                        cur_tokens = style_model.tokenize(torch.from_numpy(_vec_from_b64(_sv)).to(dev)).tolist()
+                    except Exception as _e:
+                        print("[embed] style_vec ignored:", repr(_e), flush=True)
+'''),
+    # 4) 窓口 (トップページ定義の直前に差し込む)
+    ('''@app.get("/")
+''', EMBED_ENDPOINTS + '''@app.get("/")
+'''),
+]
+
+for old, new in edits:
+    if src.count(old) != 1:
+        sys.exit("patch target not found: " + old.strip()[:60])
+    src = src.replace(old, new)
+open(path, "w", encoding="utf-8").write(src)
+print("embed patch OK")
+MRT2_EMBED_EOF
 
 if [ -z "${MRT2_KEY:-}" ] && [ ! -s /workspace/.mrt2_key ] && [ ! -t 0 ]; then
   echo "MRT2_KEY が未設定で、入力もできない環境です。RunPod のテンプレートの環境変数に MRT2_KEY (16文字以上) を入れてください"; exit 1
@@ -248,6 +388,11 @@ if ! grep -q "mrt2_swing patch" jam/app_local.py 2>/dev/null; then
   python "$W/patch_mrt2_server.py" "$W/jam/app_local.py"
 else
   echo "適用済みなので飛ばします"
+fi
+if ! grep -q "mrt2_embed patch" jam/app_local.py 2>/dev/null; then
+  python "$W/patch_mrt2_embed.py" "$W/jam/app_local.py"   # 埋め込みの入口 (/mrt-embed, /mrt-tokenize, style_vec)
+else
+  echo "埋め込みの入口も適用済みです"
 fi
 
 step 5/6 "起動用スクリプト start.sh を作成"
