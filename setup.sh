@@ -190,7 +190,7 @@ patch_mrt2_server.py を当てた後の app_local.py に、
 使い方 (setup.sh が自動で行う):
     python patch_mrt2_embed.py jam/app_local.py
 
-足すもの (3つだけ。これまでの動き・窓口はそのまま):
+足すもの (4つだけ。これまでの動き・窓口はそのまま):
   1. POST /mrt-embed     {"key":..., "texts":["lofi hip hop", ...]}
                          -> {"dim":768, "vectors":["<base64 float32>", ...], "norms":[...]}
      言葉を MusicCoCa で埋め込み (座標) にして返す。手元で座標の計算をするため。
@@ -200,6 +200,11 @@ patch_mrt2_server.py を当てた後の app_local.py に、
   3. /mrt の {"type":"set"} に "style_vec": "<base64 float32 768個>" を足せるようにする。
      付いていれば、prompts / weights から作る座標の代わりに、その座標をそのまま使う。
      付いていなければ、これまでと全く同じ動き。
+  4. POST /mrt-embed-audio {"key":..., "samples":"<base64 float32 モノラル>", "sample_rate":48000}
+                         -> {"dim":768, "vector":"<base64 float32>", "norm":..., "seconds":...}
+     音 (握る直前の 10 秒など) を MusicCoCa で座標にして返す。フェーズ5 (育つ地図) 用。
+     公式の app_local.py が音のプロンプトに使っている style_model.embed_audio をそのまま呼ぶ。
+     (2026-12-08 追加。1〜3 が当たっている app_local.py には、4 だけを足す)
 
 なぜ座標の計算を手元に置くか:
   サーバーの改造をこの 3 つに留めておけば、卒展で Mac mini に移すとき (MLX 版など別のサーバー) も
@@ -214,7 +219,8 @@ path = sys.argv[1]
 src = open(path, encoding="utf-8").read()
 
 MARK = "[mrt2_embed patch]"
-if MARK in src:
+AUDIO_MARK = "[mrt2_embed_audio patch]"
+if MARK in src and AUDIO_MARK in src:
     sys.exit("already patched")
 if "[mrt2_swing patch]" not in src:
     sys.exit("先に patch_mrt2_server.py を当ててください")
@@ -312,10 +318,50 @@ edits = [
 '''),
 ]
 
-for old, new in edits:
-    if src.count(old) != 1:
-        sys.exit("patch target not found: " + old.strip()[:60])
-    src = src.replace(old, new)
+AUDIO_ENDPOINT = '''
+
+# ---- [mrt2_embed_audio patch] audio -> style embedding -------------------------
+_MAX_AUDIO_SEC = 30
+
+
+def _embed_audio(samples, sr):
+    with torch.no_grad():
+        return style_model.embed_audio(samples, sr).float().reshape(-1).cpu().numpy()
+
+
+@app.post("/mrt-embed-audio")
+async def mrt_embed_audio(request: Request):
+    body = await request.json()
+    key = os.environ.get("MRT2_KEY", "")
+    if key and not _hmac.compare_digest(str(body.get("key", "")), key):
+        return _JSONResponse({"error": "bad key"}, status_code=403)
+    try:
+        sr = int(body.get("sample_rate", 48000))
+        samp = np.frombuffer(base64.b64decode(body.get("samples") or ""), dtype="<f4").astype(np.float32)
+        if sr < 8000 or sr > 96000 or samp.shape[0] < sr // 2:
+            raise ValueError("audio too short or bad sample_rate")
+        samp = samp[-sr * _MAX_AUDIO_SEC:]
+    except Exception as e:
+        return _JSONResponse({"error": repr(e)}, status_code=400)
+    v = await asyncio.get_event_loop().run_in_executor(None, _embed_audio, samp, sr)
+    return {"dim": int(v.shape[0]), "vector": base64.b64encode(np.asarray(v, dtype="<f4").tobytes()).decode("ascii"),
+            "norm": float(np.linalg.norm(v)), "seconds": float(samp.shape[0]) / sr}
+# ---- [/mrt2_embed_audio patch] -------------------------------------------------
+
+'''
+
+if MARK not in src:
+    for old, new in edits:
+        if src.count(old) != 1:
+            sys.exit("patch target not found: " + old.strip()[:60])
+        src = src.replace(old, new)
+if AUDIO_MARK not in src:
+    # _JSONResponse は 1〜3 の窓口で import 済み
+    target = '''@app.get("/")
+'''
+    if src.count(target) != 1:
+        sys.exit("patch target not found: @app.get(\"/\")")
+    src = src.replace(target, AUDIO_ENDPOINT + target)
 open(path, "w", encoding="utf-8").write(src)
 print("embed patch OK")
 MRT2_EMBED_EOF
@@ -389,8 +435,8 @@ if ! grep -q "mrt2_swing patch" jam/app_local.py 2>/dev/null; then
 else
   echo "適用済みなので飛ばします"
 fi
-if ! grep -q "mrt2_embed patch" jam/app_local.py 2>/dev/null; then
-  python "$W/patch_mrt2_embed.py" "$W/jam/app_local.py"   # 埋め込みの入口 (/mrt-embed, /mrt-tokenize, style_vec)
+if ! grep -q "mrt2_embed_audio patch" jam/app_local.py 2>/dev/null; then
+  python "$W/patch_mrt2_embed.py" "$W/jam/app_local.py"   # 埋め込みの入口 (/mrt-embed, /mrt-tokenize, style_vec, /mrt-embed-audio)
 else
   echo "埋め込みの入口も適用済みです"
 fi
